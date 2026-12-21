@@ -2,6 +2,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"embed"
 	"errors"
@@ -15,6 +16,7 @@ import (
 	"os/signal"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -1363,6 +1365,56 @@ func (s *BifrostHTTPServer) GetGovernanceData(ctx context.Context) *governance.G
 		return nil
 	}
 	return rows
+}
+
+// EntitiesInMemory returns the records of entityType the live store holds, in ID order, each with its
+// budgets, rate limit and their live usage and how many keys it owns, and the links placing them. A
+// record in memory has no profile, config, claims or timestamps. ok is false before the live store is
+// loaded.
+func (s *BifrostHTTPServer) EntitiesInMemory(ctx context.Context, entityType string) (records []tables.TableEntity, links []tables.TableEntityLink, ok bool) {
+	live, err := s.liveStore()
+	if err != nil {
+		return nil, nil, false
+	}
+	c := live.Collections
+	c.Entities.Range(func(e *registry.Entity) bool {
+		if e.Type != entityType {
+			return true
+		}
+		record := tables.TableEntity{
+			EntityType: e.Type, ID: e.ID, Name: e.Name, CalendarAligned: e.CalendarAligned, DisableContentLogging: e.DisableContentLogging,
+			VirtualKeyCount: int64(len(c.VirtualKeys.List(registry.VirtualKeyByOwner, e.Key))),
+		}
+		for _, id := range e.BudgetIDs {
+			if budget, held := c.Budgets.Get(id); held {
+				record.Budgets = append(record.Budgets, budget.TableBudget)
+			}
+		}
+		if rateLimit, held := c.RateLimits.Get(e.RateLimitID); held {
+			row := rateLimit.TableRateLimit
+			record.RateLimit = &row
+		}
+		records = append(records, record)
+		return true
+	})
+	c.EntityLinks.Range(func(l *registry.EntityLink) bool {
+		if l.ChildType == entityType {
+			links = append(links, tables.TableEntityLink{ChildType: l.ChildType, ChildID: l.ChildID, ParentType: l.ParentType, ParentID: l.ParentID, IsPrimary: l.Primary})
+		}
+		return true
+	})
+	slices.SortFunc(records, func(a, b tables.TableEntity) int { return strings.Compare(a.ID, b.ID) })
+	slices.SortFunc(links, func(a, b tables.TableEntityLink) int {
+		return cmp.Or(strings.Compare(a.ChildID, b.ChildID), strings.Compare(a.ParentType, b.ParentType), strings.Compare(a.ParentID, b.ParentID))
+	})
+	budgets := make([][]tables.TableBudget, 0, len(records))
+	rateLimits := make([]*tables.TableRateLimit, 0, len(records))
+	for i := range records {
+		budgets = append(budgets, records[i].Budgets)
+		rateLimits = append(rateLimits, records[i].RateLimit)
+	}
+	s.OverlayLiveUsage(ctx, budgets, rateLimits)
+	return records, links, true
 }
 
 // VirtualKeyID answers the async job executor's key lookups: it returns the ID of the loaded key

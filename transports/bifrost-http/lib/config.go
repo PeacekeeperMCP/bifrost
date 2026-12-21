@@ -299,11 +299,13 @@ type ConfigData struct {
 
 	presentSections           map[string]bool
 	presentGovernanceSections map[string]bool
-	presentMCPSections        map[string]bool
-	SkillsRegistry            *SkillsRegistryConfig `json:"skills_registry,omitempty"`
-	rejectedMCPClients        map[string]bool       // file clients dropped while loading, by name; a config.json sync keeps their stored clients
-	rejectedMCPClientIDs      map[string]bool       // the same clients by their declared client_id, for a renamed entry
-	governanceInputs          *fileGovernanceInputs // what re-preparing the governance section for a retried sync reads
+	// presentEntitySections names the types governance.entities has a section for.
+	presentEntitySections map[string]bool
+	presentMCPSections    map[string]bool
+	SkillsRegistry        *SkillsRegistryConfig `json:"skills_registry,omitempty"`
+	rejectedMCPClients    map[string]bool       // file clients dropped while loading, by name; a config.json sync keeps their stored clients
+	rejectedMCPClientIDs  map[string]bool       // the same clients by their declared client_id, for a renamed entry
+	governanceInputs      *fileGovernanceInputs // what re-preparing the governance section for a retried sync reads
 }
 
 // rejectMCPClient records a file client dropped while loading, so a config.json
@@ -700,6 +702,7 @@ func (cd *ConfigData) UnmarshalJSON(data []byte) error {
 	cd.ProxyConfig = temp.ProxyConfig
 	cd.Warp = temp.Warp
 	cd.presentGovernanceSections = nil
+	cd.presentEntitySections = nil
 	cd.governanceInputs = nil
 	if temp.Governance != nil {
 		// A retried sync re-decodes these same bytes, so duplicate keys and case-insensitive matching
@@ -712,6 +715,13 @@ func (cd *ConfigData) UnmarshalJSON(data []byte) error {
 			cd.presentGovernanceSections = make(map[string]bool, len(rawGovernanceFields))
 			for key := range rawGovernanceFields {
 				cd.presentGovernanceSections[key] = true
+			}
+			var sections map[string]json.RawMessage
+			if err := json.Unmarshal(rawGovernanceFields["entities"], &sections); err == nil {
+				cd.presentEntitySections = make(map[string]bool, len(sections))
+				for entityType, records := range sections {
+					cd.presentEntitySections[entityType] = string(records) != "null"
+				}
 			}
 		}
 	}
@@ -769,6 +779,20 @@ func (cd *ConfigData) UnmarshalJSON(data []byte) error {
 		}
 		cd.LogsStoreConfig = &logsStoreConfig
 	}
+	return nil
+}
+
+// dropRecordsOfMissingTypes takes out of a file sync the records whose entity type does not exist, which
+// the sync skipped.
+func dropRecordsOfMissingTypes(tx *gorm.DB, fileSync *GovernanceFileSync) error {
+	if len(fileSync.Entities) == 0 {
+		return nil
+	}
+	var slugs []string
+	if err := tx.Model(&configstoreTables.TableEntityType{}).Pluck("slug", &slugs).Error; err != nil {
+		return fmt.Errorf("failed to read entity types: %w", err)
+	}
+	fileSync.Entities = slices.DeleteFunc(fileSync.Entities, func(e configstore.EntityConfig) bool { return !slices.Contains(slugs, e.Type) })
 	return nil
 }
 
@@ -3359,19 +3383,24 @@ func unresolvedClientCredential(cc *schemas.MCPClientCredentialsConfig) string {
 	return ""
 }
 
-// pinnedPerUserDiscoveryError checks fileClient's per_user_discovery against the
+// pinnedPerUserDiscoveryError checks fileClient's per_user_discovery and last_user_credential against the
 // auth and connection types its existing client keeps, which
 // pinMCPClientImmutableFields will pin it to. Loading checked it against the
 // types the file declares; a block that declares others would otherwise store
 // the flag on a client it cannot apply to, which then fails to load at every
 // boot. An unset flag stays valid: it keeps or clears the stored value.
 func pinnedPerUserDiscoveryError(fileClient, existing *schemas.MCPClientConfig) error {
-	return mcp.ValidatePerUserDiscovery(&schemas.MCPClientConfig{
-		Name:             fileClient.Name,
-		AuthType:         existing.AuthType,
-		ConnectionType:   existing.ConnectionType,
-		PerUserDiscovery: fileClient.PerUserDiscovery,
-	})
+	pinned := &schemas.MCPClientConfig{
+		Name:               fileClient.Name,
+		AuthType:           existing.AuthType,
+		ConnectionType:     existing.ConnectionType,
+		PerUserDiscovery:   fileClient.PerUserDiscovery,
+		LastUserCredential: fileClient.LastUserCredential,
+	}
+	if err := mcp.ValidatePerUserDiscovery(pinned); err != nil {
+		return err
+	}
+	return mcp.ValidateLastUserCredential(pinned)
 }
 
 // pinMCPClientImmutableFields rewrites a file-declared client so that fields
@@ -4690,6 +4719,12 @@ func loadGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 			}
 			configData.Governance = governance
 		}
+		// Only the first attempt warns about what this build leaves out.
+		warn := logger.Warn
+		if attempt > 1 {
+			warn = func(string, ...any) {}
+		}
+		dropUnreadEntityTypes(configData.Governance, warn)
 		var err error
 		if configData.Governance != nil {
 			// The key lookup reads the store too, so a conflict there is retried like one in the merge.
@@ -5475,7 +5510,8 @@ func syncGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 	}
 	var fileSync *GovernanceFileSync
 	if config.ConfigStore != nil && hasChanges {
-		// Taken before the write, which strips the records' inline budgets in place.
+		// Taken before the write, which strips the records' inline budgets in place; the ones it could
+		// not write, for want of their type, are taken out after it.
 		fileSync = &GovernanceFileSync{
 			Entities: append(append([]configstore.EntityConfig{}, entitiesToAdd...), entitiesToUpdate...),
 		}
@@ -5491,8 +5527,12 @@ func syncGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 			forceFileSync,
 			declaredBudgetIDs(configData.Governance.Budgets),
 			configData.Governance,
+			newFileLimitHolders(configData, forceFileSync),
 			alignmentBefore)
 		if err != nil {
+			return nil, err
+		}
+		if err := dropRecordsOfMissingTypes(tx, fileSync); err != nil {
 			return nil, err
 		}
 	}
@@ -5988,6 +6028,17 @@ func governanceLimitsToKeep(ctx context.Context, store configstore.ConfigStore, 
 		}
 	}
 	markInlineGovernanceLimits(configData.Governance, budgets, rateLimits)
+	// A record of a type this build does not read keeps its limits: the file's say on it was skipped.
+	for _, budget := range existing.Budgets {
+		if owner := recordOwnerOf(&budget); owner != "" && !configReadsEntityType(owner) {
+			budgets[budget.ID] = true
+		}
+	}
+	for _, rateLimit := range existing.RateLimits {
+		if rateLimit.OwnerType != nil && isRecordOwnerType(*rateLimit.OwnerType) && !configReadsEntityType(*rateLimit.OwnerType) {
+			rateLimits[rateLimit.ID] = true
+		}
+	}
 
 	var budgetCandidates, rateLimitCandidates []string
 	if configData.governanceSectionPresent("budgets") {
@@ -6077,310 +6128,6 @@ func markInlineGovernanceLimits(governance *configstore.GovernanceConfig, budget
 	}
 }
 
-// routingRulePruneCandidates returns the IDs of stored routing rules a present config.json
-// section no longer declares. Mirrors virtualKeyPruneCandidates, but carries the
-// source-of-truth check itself because it is called from the merge path rather than from
-// pruneGovernanceConfigToFile, which is already gated.
-//
-// Routing rules are the only governance collection with a cross-row invariant: one rule per
-// (scope, scope_id, priority). Rule IDs usually encode the model, so swapping a model mints a
-// new ID that reuses the priority the old row is vacating. Pruning them in
-// pruneGovernanceConfigToFile would delete in a later transaction, after the inserts have
-// already collided with the rows being removed - so these are deleted in the sync transaction
-// instead. The prune condition is unchanged: split keeps DB-only rows, only ordering differs.
-func routingRulePruneCandidates(existing []configstoreTables.TableRoutingRule, configData *ConfigData) []string {
-	if !configData.isConfigJSONSourceOfTruth() || !configData.governanceSectionPresent("routing_rules") {
-		return nil
-	}
-	keep := make(map[string]bool, len(configData.Governance.RoutingRules))
-	for _, rule := range configData.Governance.RoutingRules {
-		keep[rule.ID] = true
-	}
-	candidates := make([]string, 0, len(existing))
-	for _, rule := range existing {
-		if rule.ID != "" && !keep[rule.ID] {
-			candidates = append(candidates, rule.ID)
-		}
-	}
-	return candidates
-}
-
-// dropRoutingRulesByID returns rules minus the given IDs, keeping the in-memory governance
-// snapshot consistent with the deletes applied to the store in the same sync. The governance
-// store is seeded from this slice, so a rule left here after being deleted from the DB would
-// keep routing traffic until the next restart.
-func dropRoutingRulesByID(rules []configstoreTables.TableRoutingRule, ids []string) []configstoreTables.TableRoutingRule {
-	if len(ids) == 0 {
-		return rules
-	}
-	removed := make(map[string]bool, len(ids))
-	for _, id := range ids {
-		removed[id] = true
-	}
-	kept := make([]configstoreTables.TableRoutingRule, 0, len(rules))
-	for _, rule := range rules {
-		if removed[rule.ID] {
-			continue
-		}
-		kept = append(kept, rule)
-	}
-	return kept
-}
-
-// routingRuleLabel names a routing rule in logs and errors. Rules declared in config.json
-// without an id have none until resolveRoutingRuleIDs runs, so they are named by name and scope.
-func routingRuleLabel(rule configstoreTables.TableRoutingRule) string {
-	if rule.ID != "" {
-		return strconv.Quote(rule.ID)
-	}
-	return fmt.Sprintf("%q (%s, no id)", rule.Name, routingRuleScopeLabel(rule))
-}
-
-// routingRuleScopeLabel renders a rule's scope for log messages, e.g. `scope global` or `scope team "t1"`.
-func routingRuleScopeLabel(rule configstoreTables.TableRoutingRule) string {
-	scope := rule.Scope
-	if scope == "" {
-		scope = "global"
-	}
-	if rule.ScopeID == nil || *rule.ScopeID == "" {
-		return "scope " + scope
-	}
-	return fmt.Sprintf("scope %s %q", scope, *rule.ScopeID)
-}
-
-// routingRuleNameKey is the identity of a config.json routing rule declared without an id:
-// (scope, scope_id, name), the columns of the idx_routing_rule_scope_name unique index.
-func routingRuleNameKey(rule configstoreTables.TableRoutingRule) string {
-	scopeID := ""
-	if rule.ScopeID != nil {
-		scopeID = *rule.ScopeID
-	}
-	return rule.Scope + "\x00" + scopeID + "\x00" + rule.Name
-}
-
-// resolveRoutingRuleIDs assigns IDs to config.json routing rules that omit one. A rule with an
-// id keeps it and is matched by ID as before. A rule without one adopts the ID of the stored
-// rule with the same (scope, scope_id, name), or gets a new UUID when none exists, so editing
-// such a rule updates it in place instead of inserting a second row at the same priority.
-//
-// It returns the rules to merge and the set of IDs that were filled in here. The caller hashes
-// those rules with an empty ID, which keeps their stored config hash stable across restarts
-// and leaves the hash of every rule that declares an id unchanged.
-//
-// A rule without an id is skipped with a warning when its name is ambiguous: another rule in
-// the file has the same (scope, scope_id, name), or more than one stored rule does (possible
-// only for global rules, whose NULL scope_id the unique index does not compare).
-func resolveRoutingRuleIDs(fileRules, existing []configstoreTables.TableRoutingRule) ([]configstoreTables.TableRoutingRule, map[string]bool) {
-	hasIDLess := false
-	for _, rule := range fileRules {
-		if rule.ID == "" {
-			hasIDLess = true
-			break
-		}
-	}
-	if !hasIDLess {
-		return fileRules, nil
-	}
-
-	// Drop file rules that share a name key with an ID-less rule declared before them, and
-	// ID-less rules that share one with any earlier rule. Keys held only by rules with ids
-	// keep today's behavior.
-	seen := make(map[string]configstoreTables.TableRoutingRule, len(fileRules))
-	seenIDLess := make(map[string]bool)
-	kept := make([]configstoreTables.TableRoutingRule, 0, len(fileRules))
-	for _, rule := range fileRules {
-		key := routingRuleNameKey(rule)
-		if first, ok := seen[key]; ok && (rule.ID == "" || seenIDLess[key]) {
-			logger.Warn("routing rule %s: rule %s in config.json already uses name %q in %s; a rule without an id is matched by its name, so names must be unique within a scope. Skipping this rule", routingRuleLabel(rule), routingRuleLabel(first), rule.Name, routingRuleScopeLabel(rule))
-			continue
-		}
-		if _, ok := seen[key]; !ok {
-			seen[key] = rule
-		}
-		if rule.ID == "" {
-			seenIDLess[key] = true
-		}
-		kept = append(kept, rule)
-	}
-
-	// A stored rule claimed by an explicit id in the file is never a name match.
-	claimed := make(map[string]bool, len(kept))
-	for _, rule := range kept {
-		if rule.ID != "" {
-			claimed[rule.ID] = true
-		}
-	}
-	candidates := make(map[string][]string)
-	for _, rule := range existing {
-		if claimed[rule.ID] {
-			continue
-		}
-		key := routingRuleNameKey(rule)
-		candidates[key] = append(candidates[key], rule.ID)
-	}
-
-	resolved := make([]configstoreTables.TableRoutingRule, 0, len(kept))
-	idOmitted := make(map[string]bool)
-	for _, rule := range kept {
-		if rule.ID != "" {
-			resolved = append(resolved, rule)
-			continue
-		}
-		matches := candidates[routingRuleNameKey(rule)]
-		switch len(matches) {
-		case 0:
-			rule.ID = uuid.NewString()
-		case 1:
-			rule.ID = matches[0]
-		default:
-			logger.Warn("routing rule %s: %d stored rules (%s) share this name in %s, so the rule cannot be matched without an id. Add the id of the rule to update to config.json, or delete the duplicates. Skipping this rule", routingRuleLabel(rule), len(matches), strings.Join(matches, ", "), routingRuleScopeLabel(rule))
-			continue
-		}
-		idOmitted[rule.ID] = true
-		resolved = append(resolved, rule)
-	}
-	return resolved, idOmitted
-}
-
-// dropRoutingRulePriorityConflicts removes config.json routing rule adds and updates that would
-// leave two rules at the same (scope, scope_id, priority), which SyncRoutingRules rejects and
-// which would otherwise fail the whole governance sync and stop startup. The usual cause is a
-// rule whose id (or, without an id, whose name) changed: in split mode the old row is not
-// pruned and still holds the priority.
-//
-// The check runs on the state after the sync: stored rules minus deletes, with updates applied,
-// plus adds. Rules the sync leaves as they are win over rules it would write; among rules it
-// would write, the one declared first in config.json wins. A skipped add is not written; a
-// skipped update leaves the stored version in place, restored into stored from storedByID (the
-// pre-merge snapshot). Restoring can move a rule back onto a priority another write now takes,
-// so the check repeats until nothing more is skipped.
-func dropRoutingRulePriorityConflicts(
-	stored []configstoreTables.TableRoutingRule,
-	storedByID map[string]configstoreTables.TableRoutingRule,
-	fileRules []configstoreTables.TableRoutingRule,
-	toAdd, toUpdate []configstoreTables.TableRoutingRule,
-	toDelete []string,
-) ([]configstoreTables.TableRoutingRule, []configstoreTables.TableRoutingRule) {
-	if len(toAdd) == 0 && len(toUpdate) == 0 {
-		return toAdd, toUpdate
-	}
-	fileOrder := make(map[string]int, len(fileRules))
-	for i, rule := range fileRules {
-		fileOrder[rule.ID] = i
-	}
-	deleted := make(map[string]bool, len(toDelete))
-	for _, id := range toDelete {
-		deleted[id] = true
-	}
-	storedIndex := make(map[string]int, len(stored))
-	for j, rule := range stored {
-		storedIndex[rule.ID] = j
-	}
-	pending := make(map[string]bool, len(toAdd)+len(toUpdate))
-	for _, rule := range toAdd {
-		pending[rule.ID] = true
-	}
-	for _, rule := range toUpdate {
-		pending[rule.ID] = true
-	}
-	skipped := make(map[string]bool)
-
-	priorityKey := func(rule configstoreTables.TableRoutingRule) string {
-		scopeID := ""
-		if rule.ScopeID != nil {
-			scopeID = *rule.ScopeID
-		}
-		return rule.Scope + "\x00" + scopeID + "\x00" + strconv.Itoa(rule.Priority)
-	}
-	skip := func(rule configstoreTables.TableRoutingRule, holder configstoreTables.TableRoutingRule) {
-		pending[rule.ID] = false
-		skipped[rule.ID] = true
-		action := "not adding it"
-		if j, ok := storedIndex[rule.ID]; ok {
-			stored[j] = storedByID[rule.ID]
-			action = "keeping its last persisted version"
-		}
-		if _, inFile := fileOrder[holder.ID]; inFile {
-			logger.Warn("routing rule %s (%q) from config.json: priority %d in %s is also set on rule %s (%q) in config.json; %s. Give each rule in a scope its own priority", routingRuleLabel(rule), rule.Name, rule.Priority, routingRuleScopeLabel(rule), routingRuleLabel(holder), holder.Name, action)
-			return
-		}
-		logger.Warn("routing rule %s (%q) from config.json: priority %d in %s is already held by stored rule %s (%q), which is not in config.json; %s. Delete rule %s, or restore the id or name the config entry had before, to apply it", routingRuleLabel(rule), rule.Name, rule.Priority, routingRuleScopeLabel(rule), routingRuleLabel(holder), holder.Name, action, routingRuleLabel(holder))
-	}
-
-	for {
-		groups := make(map[string][]configstoreTables.TableRoutingRule)
-		var order []string
-		addToGroup := func(rule configstoreTables.TableRoutingRule) {
-			key := priorityKey(rule)
-			if _, ok := groups[key]; !ok {
-				order = append(order, key)
-			}
-			groups[key] = append(groups[key], rule)
-		}
-		for _, rule := range stored {
-			if !deleted[rule.ID] {
-				addToGroup(rule)
-			}
-		}
-		for _, rule := range toAdd {
-			if pending[rule.ID] {
-				addToGroup(rule)
-			}
-		}
-
-		changed := false
-		for _, key := range order {
-			group := groups[key]
-			if len(group) < 2 {
-				continue
-			}
-			var writes, settled []configstoreTables.TableRoutingRule
-			for _, rule := range group {
-				if pending[rule.ID] {
-					writes = append(writes, rule)
-				} else {
-					settled = append(settled, rule)
-				}
-			}
-			if len(writes) == 0 {
-				continue
-			}
-			if len(settled) > 0 {
-				for _, rule := range writes {
-					skip(rule, settled[0])
-				}
-				changed = true
-				continue
-			}
-			sort.SliceStable(writes, func(a, b int) bool { return fileOrder[writes[a].ID] < fileOrder[writes[b].ID] })
-			for _, rule := range writes[1:] {
-				skip(rule, writes[0])
-			}
-			changed = true
-		}
-		if !changed {
-			break
-		}
-	}
-
-	if len(skipped) == 0 {
-		return toAdd, toUpdate
-	}
-	keptAdds := make([]configstoreTables.TableRoutingRule, 0, len(toAdd))
-	for _, rule := range toAdd {
-		if !skipped[rule.ID] {
-			keptAdds = append(keptAdds, rule)
-		}
-	}
-	keptUpdates := make([]configstoreTables.TableRoutingRule, 0, len(toUpdate))
-	for _, rule := range toUpdate {
-		if !skipped[rule.ID] {
-			keptUpdates = append(keptUpdates, rule)
-		}
-	}
-	return keptAdds, keptUpdates
-}
-
 // pruneGovernanceConfigToFile removes DB-only governance rows for file-present collections, as the last
 // step of the sync's transaction tx. guard holds the prune guard's answers, resolved at the start of the
 // sync in tx. Its error is returned so the caller can retry the sync.
@@ -6465,21 +6212,17 @@ func pruneGovernanceConfigToFile(ctx context.Context, config *Config, configData
 				}
 			}
 		}
-		if configData.governanceSectionPresent("entities") {
-			// Records of the types the file speaks for that it does not declare are deleted; records
-			// of other types are left alone.
-			pruned := prunedEntityTypes(configData.Governance)
-			keep := make(map[string]bool, len(configData.Governance.Entities))
-			for _, row := range configData.Governance.Entities {
-				keep[row.Key()] = true
+		// A record its type's section does not declare is deleted; a type without a section is left alone.
+		keepRecords := make(map[string]bool, len(configData.Governance.Entities))
+		for _, row := range configData.Governance.Entities {
+			keepRecords[row.Key()] = true
+		}
+		for _, existing := range config.boot.governance.Entities {
+			if existing.ID == "" || keepRecords[existing.Key()] || !configData.entitySectionPresent(existing.Type) {
+				continue
 			}
-			for _, existing := range config.boot.governance.Entities {
-				if existing.ID == "" || keep[existing.Key()] || !pruned[existing.Type] {
-					continue
-				}
-				if err := config.ConfigStore.DeleteEntity(ctx, existing.Type, existing.ID, tx); err != nil && !errors.Is(err, configstore.ErrNotFound) {
-					return fmt.Errorf("failed to delete %s record %s: %w", existing.Type, existing.ID, err)
-				}
+			if err := config.ConfigStore.DeleteEntity(ctx, existing.Type, existing.ID, tx); err != nil && !errors.Is(err, configstore.ErrNotFound) {
+				return fmt.Errorf("failed to delete %s record %s: %w", existing.Type, existing.ID, err)
 			}
 		}
 		if configData.governanceSectionPresent("providers") {
@@ -6570,6 +6313,7 @@ func updateGovernanceConfigInStore(
 	isConfigJSONSourceOfTruth bool,
 	budgetIDsInConfigJSON map[string]bool,
 	governanceInConfigJSON *configstore.GovernanceConfig,
+	holders *fileLimitHolders,
 	alignmentBefore *limitAlignment,
 ) error {
 	logger.Debug("updating governance config in store with merged items")
@@ -6673,6 +6417,9 @@ func updateGovernanceConfigInStore(
 			if governed.rateLimits[rateLimit.ID] {
 				continue
 			}
+			// Who holds a stored rate limit is settled where its record is saved, which refuses to take
+			// one from a holder the file does not declare.
+			rateLimit.OwnerType, rateLimit.OwnerID = nil, nil
 			if err := config.ConfigStore.UpdateRateLimit(ctx, &rateLimit, tx); err != nil {
 				return fmt.Errorf("failed to update rate limit %s: %w", rateLimit.ID, err)
 			}
@@ -6693,6 +6440,7 @@ func updateGovernanceConfigInStore(
 				}
 			}
 		}
+		skippedRecords := map[string]bool{}
 		saveRecords := func(records []configstore.EntityConfig, update bool) error {
 			for i := range records {
 				record := &records[i]
@@ -6714,15 +6462,22 @@ func updateGovernanceConfigInStore(
 						return err
 					}
 				}
-				pendingRecordInlineBudgets = append(pendingRecordInlineBudgets, inline...)
 				record.Budgets = nil
-				if err := saveEntityConfig(ctx, config.ConfigStore, tx, *record); err != nil {
+				err := saveEntityConfig(ctx, config.ConfigStore, tx, *record, holders)
+				if errors.Is(err, configstore.ErrUnknownEntityType) {
+					// Its declaration was refused above, or never made.
+					logger.Error("config.json declares %s record %s, but there is no entity type %s: the record is skipped", record.Type, record.ID, record.Type)
+					skippedRecords[key] = true
+					continue
+				}
+				if err != nil {
 					verb := "create"
 					if update {
 						verb = "update"
 					}
 					return fmt.Errorf("failed to %s %s record %s: %w", verb, record.Type, record.ID, err)
 				}
+				pendingRecordInlineBudgets = append(pendingRecordInlineBudgets, inline...)
 			}
 			return nil
 		}
@@ -6734,6 +6489,9 @@ func updateGovernanceConfigInStore(
 		}
 		for _, records := range [][]configstore.EntityConfig{entitiesToAdd, entitiesToUpdate} {
 			for _, record := range records {
+				if skippedRecords[record.Key()] {
+					continue
+				}
 				if err := setRecordParents(ctx, config.ConfigStore, tx, record); err != nil {
 					return fmt.Errorf("failed to link %s record %s: %w", record.Type, record.ID, err)
 				}
@@ -6760,16 +6518,32 @@ func updateGovernanceConfigInStore(
 		slices.SortStableFunc(budgetWrites, func(a, b budgetWrite) int { return strings.Compare(a.budget.ID, b.budget.ID) })
 		for _, write := range budgetWrites {
 			budget := write.budget
-			if owner := recordOwnerOf(&budget); owner != "" && governed.skipBudget(ctx, owner, budget.OwnerID, budget.ID) {
+			owner := recordOwnerOf(&budget)
+			if owner != "" && governed.skipBudget(ctx, owner, budget.OwnerID, budget.ID) {
 				continue
 			}
 			create := write.create
-			if write.inline {
+			if owner != "" && !create {
 				existing, err := config.ConfigStore.GetBudget(ctx, budget.ID, tx)
 				switch {
 				case err == nil:
+					holder, err := budgetHolderOf(tx, existing)
+					if err != nil {
+						return fmt.Errorf("failed to read who holds budget %s: %w", budget.ID, err)
+					}
+					if holders.refuses("budget", budget.ID, holder, owner, *budget.OwnerID) {
+						if err := clearRecordHash(tx, owner, *budget.OwnerID); err != nil {
+							return fmt.Errorf("failed to update %s record %s: %w", owner, *budget.OwnerID, err)
+						}
+						continue
+					}
+					if holder != (limitHolder{}) && holder != (limitHolder{owner, *budget.OwnerID}) {
+						if err := releaseBudgetFromHolder(tx, budget.ID); err != nil {
+							return fmt.Errorf("failed to release budget %s from %s %s: %w", budget.ID, holder.kind, holder.id, err)
+						}
+					}
 					budget.CreatedAt = existing.CreatedAt
-				case errors.Is(err, configstore.ErrNotFound):
+				case errors.Is(err, configstore.ErrNotFound) && write.inline:
 					create = true
 					if budget.LastReset.IsZero() {
 						budget.LastReset = time.Now()
@@ -7576,7 +7350,7 @@ func validateBudgetLinkOwnership(tx *gorm.DB, budgetID *string, ownerType, owner
 		return fmt.Errorf("failed to validate budget ownership for %s %q: %w", ownerType, ownerID, err)
 	}
 
-	if (budget.OwnerType != nil && *budget.OwnerType == schemas.EntityTypeTeam) || budget.VirtualKeyID != nil || budget.ProviderConfigID != nil {
+	if (budget.OwnerType != nil && isRecordOwnerType(*budget.OwnerType)) || budget.VirtualKeyID != nil || budget.ProviderConfigID != nil {
 		return fmt.Errorf("budget_id %q is already owned by another governance entity and cannot be linked to %s %q", id, ownerType, ownerID)
 	}
 
@@ -7615,7 +7389,7 @@ func validateRateLimitLinkOwnership(tx *gorm.DB, rateLimitID *string, ownerType,
 	}
 
 	var rateLimit configstoreTables.TableRateLimit
-	if err := tx.Select("id").Where("id = ?", id).First(&rateLimit).Error; err != nil {
+	if err := tx.Select("id", "owner_type", "owner_id").Where("id = ?", id).First(&rateLimit).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return fmt.Errorf("rate_limit_id %q referenced by %s %q does not exist", id, ownerType, ownerID)
 		}
@@ -7644,14 +7418,8 @@ func validateRateLimitLinkOwnership(tx *gorm.DB, rateLimitID *string, ownerType,
 		return fmt.Errorf("failed to validate rate_limit ownership for %s %q: %w", ownerType, ownerID, err)
 	}
 
-	var teamOwner configstoreTables.TableRateLimit
-	if err := tx.Model(&configstoreTables.TableRateLimit{}).
-		Where("id = ? AND owner_type = ?", id, schemas.EntityTypeTeam).
-		Select("id", "owner_id").
-		First(&teamOwner).Error; err == nil {
-		return fmt.Errorf("rate_limit_id %q is already linked to team %q; cannot link to %s %q", id, *teamOwner.OwnerID, ownerType, ownerID)
-	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
-		return fmt.Errorf("failed to validate rate_limit ownership for %s %q: %w", ownerType, ownerID, err)
+	if rateLimit.OwnerType != nil && rateLimit.OwnerID != nil && isRecordOwnerType(*rateLimit.OwnerType) {
+		return fmt.Errorf("rate_limit_id %q is already linked to %s %q; cannot link to %s %q", id, *rateLimit.OwnerType, *rateLimit.OwnerID, ownerType, ownerID)
 	}
 
 	var vkOwner configstoreTables.TableVirtualKeyProviderConfig
@@ -8980,7 +8748,8 @@ func rateLimitSharedBeyondTier(ctx context.Context, tx *gorm.DB, rateLimitID, mc
 		{&configstoreTables.TableModelConfig{}, "rate_limit_id = ? AND id <> ?", []any{rateLimitID, mcID}},
 		{&configstoreTables.TableVirtualKey{}, "rate_limit_id = ?", []any{rateLimitID}},
 		{&configstoreTables.TableVirtualKeyProviderConfig{}, "rate_limit_id = ?", []any{rateLimitID}},
-		{&configstoreTables.TableRateLimit{}, "id = ? AND owner_type IN ?", []any{rateLimitID, []string{schemas.EntityTypeTeam, schemas.EntityTypeCustomer}}},
+		// An owner pair naming a record, or a holder another build adds.
+		{&configstoreTables.TableRateLimit{}, "id = ? AND owner_type IS NOT NULL AND owner_type NOT IN ?", []any{rateLimitID, []string{"", limitHolderVirtualKey, "provider_config", limitHolderModelConfig, limitHolderProvider}}},
 		{&configstoreTables.TableProvider{}, "rate_limit_id = ?", []any{rateLimitID}},
 	}
 	for _, owner := range owners {
@@ -12117,7 +11886,7 @@ func runEntityCutover(ctx context.Context, store configstore.ConfigStore, logger
 // key, a provider or model config, or a user.
 func isRecordOwnerType(ownerType string) bool {
 	switch ownerType {
-	case "", "user", "virtual_key", "provider_config", "model_config":
+	case "", "user", "virtual_key", "provider_config", "model_config", "provider":
 		return false
 	}
 	return true

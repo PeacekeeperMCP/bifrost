@@ -44,6 +44,11 @@ func dbForUpdate(db *gorm.DB) *gorm.DB {
 // model configs, Virtual MCPs) to memory.
 type GovernanceManager interface {
 	GetGovernanceData(ctx context.Context) *governance.GovernanceData
+	// EntitiesInMemory returns the records of an entity type this node holds in memory that the caller
+	// may see, in ID order, each with its limits' live usage, and the links placing them. It reads no
+	// record from the database, so it shows whether a write reached this node; ok is false when memory
+	// is not available.
+	EntitiesInMemory(ctx context.Context, entityType string) (records []configstoreTables.TableEntity, links []configstoreTables.TableEntityLink, ok bool)
 	// ReloadVirtualKey, ReloadEntity and ReloadModelConfig bring a written owner into
 	// memory and return only an error; a handler that answers with the owner reads its row itself
 	// after the reload and its follow-ups, and a response that shows the row's limits gives them
@@ -329,8 +334,8 @@ type GovernanceHandler struct {
 	// customer usage sorts order by. Nil on OSS builds.
 	externalEntityGovernanceResolver ExternalEntityGovernanceResolver
 	// virtualKeyAssigneeResolver, when non-nil, supplies the user each VK is
-	// assigned to (enterprise: the enterprise_virtual_key_users link). Injected at
-	// construction; nil on OSS builds, which have no user directory.
+	// assigned to, on a build with a user directory. Injected at
+	// construction; nil on OSS builds, which have none.
 	virtualKeyAssigneeResolver VirtualKeyAssigneeResolver
 	// sidekiq and notify back the daily expired-key cleanup job; see virtualkeyexpiry.go.
 	sidekiq           *sidekiq.Runner

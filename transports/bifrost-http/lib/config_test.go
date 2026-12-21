@@ -2973,23 +2973,61 @@ func makeMCPClientConfig(id, name string) schemas.MCPClientConfig {
 // SQLite Integration Test Helpers
 // =============================================================================
 
-// testLogger is a minimal logger implementation for testing
-type testLogger struct{}
+// testLogger is a minimal logger for tests. It records Fatal, Error and Warn so a test can see a
+// startup crash or a missing warning instead of a silent no-op.
+type testLogger struct {
+	mu       sync.Mutex
+	fatals   []string
+	errors   []string
+	warnings []string
+}
 
-func (l *testLogger) Debug(msg string, args ...any)                     {}
-func (l *testLogger) Info(msg string, args ...any)                      {}
-func (l *testLogger) Warn(msg string, args ...any)                      {}
-func (l *testLogger) Error(msg string, args ...any)                     {}
-func (l *testLogger) Fatal(msg string, args ...any)                     {}
+func (l *testLogger) Debug(msg string, args ...any) {}
+func (l *testLogger) Info(msg string, args ...any)  {}
+
+// Warn records the formatted message.
+func (l *testLogger) Warn(msg string, args ...any) { l.record(&l.warnings, msg, args...) }
+
+// Error records the formatted message.
+func (l *testLogger) Error(msg string, args ...any) { l.record(&l.errors, msg, args...) }
+
+// Fatal records the formatted message instead of exiting.
+func (l *testLogger) Fatal(msg string, args ...any)                     { l.record(&l.fatals, msg, args...) }
 func (l *testLogger) SetLevel(level schemas.LogLevel)                   {}
 func (l *testLogger) SetOutputType(outputType schemas.LoggerOutputType) {}
 func (l *testLogger) LogHTTPRequest(level schemas.LogLevel, msg string) schemas.LogEventBuilder {
 	return schemas.NoopLogEvent
 }
 
+// record appends one formatted message under the lock; the sync logs from goroutines in some paths.
+func (l *testLogger) record(into *[]string, msg string, args ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	*into = append(*into, fmt.Sprintf(msg, args...))
+}
+
+// Fatals returns the Fatal messages logged so far.
+func (l *testLogger) Fatals() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.fatals)
+}
+
+// Errors returns the Error messages logged so far.
+func (l *testLogger) Errors() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.errors)
+}
+
 // initTestLogger initializes the global logger for SQLite integration tests
-func initTestLogger() {
-	SetLogger(&testLogger{})
+func initTestLogger() { installTestLogger() }
+
+// installTestLogger installs a fresh recording logger and returns it, for tests that check what boot logs.
+func installTestLogger() *testLogger {
+	l := &testLogger{}
+	SetLogger(l)
+	return l
 }
 
 // createTestSQLiteConfigStore creates a real SQLite-backed config store for integration tests.
@@ -10273,7 +10311,7 @@ func TestVirtualKeyConfigSyncPreservesDisableAfterRead(t *testing.T) {
 	cfg.boot = &bootConfig{governance: snapshot}
 	mergeGovernanceConfig(ctx, cfg, data, snapshot)
 
-	assert.Equal(t, schemas.Ptr(true), cfg.boot.governance.VirtualKeys[0].IsActive)
+	assert.Equal(t, schemas.Ptr(false), cfg.boot.governance.VirtualKeys[0].IsActive, "memory follows the stored state")
 	updated := verifyVirtualKeyInDB(t, cfg.ConfigStore, key.ID)
 	assert.Equal(t, "changed in the file", updated.Description)
 	assert.Equal(t, schemas.Ptr(false), updated.IsActive)
@@ -17665,6 +17703,7 @@ func TestUpdateGovernanceConfigInStore_RejectsSharedGovernanceIDs(t *testing.T) 
 				false,
 				nil,
 				nil,
+				nil, // limit holders
 				nil, // alignment before
 			)
 		})
@@ -18363,7 +18402,7 @@ func TestGenerateEntityHash_TeamRecordRuntimeVsMigrationParity(t *testing.T) {
 
 			saved := team
 			saved.Budgets = nil
-			err = saveEntityConfig(ctx, store, store.DB(), saved)
+			err = saveEntityConfig(ctx, store, store.DB(), saved, nil)
 			require.NoError(t, err)
 			require.NoError(t, setRecordParents(ctx, store, store.DB(), saved))
 			for _, b := range team.Budgets {
@@ -18381,6 +18420,10 @@ func TestGenerateEntityHash_TeamRecordRuntimeVsMigrationParity(t *testing.T) {
 				require.NotNil(t, fromDB.ParsedProfile, "AfterFind did not populate ParsedProfile")
 			}
 
+			// An inline budget names no owner in the file; its stored row names the team.
+			for i := range fromDB.Budgets {
+				fromDB.Budgets[i].OwnerType, fromDB.Budgets[i].OwnerID = nil, nil
+			}
 			hashAfterLoad, err := configstore.GenerateEntityHash(fromDB)
 			require.NoError(t, err)
 			assert.Equal(t, hashBeforeSave, hashAfterLoad, "a stored team must hash as the file declared it")
@@ -20780,6 +20823,7 @@ var excludedSchemaFields = map[string]map[string]bool{
 		"targets":     true,
 		"fallbacks":   true,
 		"routing":     true,
+		"migration":   true, // Written by the v3 migration CLI
 	},
 	"client": {
 		"allowed_headers": true, // Not in ClientConfig
@@ -20868,6 +20912,10 @@ func getSchemaPropertiesAtPath(schema map[string]interface{}, path string) map[s
 		prop, ok := current[part].(map[string]interface{})
 		if !ok {
 			return nil
+		}
+		// An object of lists keyed by name (governance.entities) is read as the lists' schema.
+		if section, ok := prop["additionalProperties"].(map[string]interface{}); ok && section["type"] == "array" {
+			prop = section
 		}
 
 		// Check if this is a $ref

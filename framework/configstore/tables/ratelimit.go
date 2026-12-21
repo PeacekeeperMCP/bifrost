@@ -126,6 +126,9 @@ func (rl *TableRateLimit) AdoptCalendarAlignment(now time.Time) bool {
 		if duration == nil || !IsCalendarAlignableDuration(*duration) {
 			return false
 		}
+		if rollingWindowExpired(*duration, rl.CreatedAt, *lastReset, now) {
+			return false
+		}
 		// Rate limits carry no quarter definition, so the fiscal start is not
 		// applicable here; see QuarterStartNotApplicable.
 		start := GetCalendarPeriodStart(*duration, now, QuarterStartNotApplicable)

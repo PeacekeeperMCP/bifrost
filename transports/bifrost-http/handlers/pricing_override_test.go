@@ -26,6 +26,11 @@ func (pricingOverrideTestGovernanceManager) GetGovernanceData(ctx context.Contex
 	return nil
 }
 
+// EntitiesInMemory reports no memory: the fake holds no records.
+func (pricingOverrideTestGovernanceManager) EntitiesInMemory(context.Context, string) ([]configstoreTables.TableEntity, []configstoreTables.TableEntityLink, bool) {
+	return nil, nil, false
+}
+
 // OverlayLiveUsage changes nothing: the fake has no governance store.
 func (pricingOverrideTestGovernanceManager) OverlayLiveUsage(context.Context, [][]configstoreTables.TableBudget, []*configstoreTables.TableRateLimit) bool {
 	return false

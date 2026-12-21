@@ -1,1 +1,1 @@
-- feat: every record a request belongs to, teams and customers included, is its own model router scope level, ordered by type depth then membership order; a user in two teams matches the first team's routers, then the second's
+- feat: model routers can be scoped to business units and records of any custom entity type, tried from the level closest to people upwards and alphabetically within a level; routing with only teams and customers does not change
