@@ -16994,7 +16994,7 @@ func TestSQLite_SourceOfTruthConfigJSON_LimitPruneGuardKeepsWhatItProtects(t *te
 	config1.Close(ctx)
 
 	var askedBudgets, askedRateLimits []string
-	RegisterGovernanceLimitPruneGuard(func(_ context.Context, _ configstore.ConfigStore, budgetIDs, rateLimitIDs []string) (map[string]bool, map[string]bool, error) {
+	RegisterGovernanceLimitPruneGuard(func(_ context.Context, _ configstore.ConfigStore, _ *gorm.DB, budgetIDs, rateLimitIDs []string) (map[string]bool, map[string]bool, error) {
 		askedBudgets, askedRateLimits = budgetIDs, rateLimitIDs
 		return map[string]bool{"guarded-budget": true}, map[string]bool{"guarded-rl": true}, nil
 	})
@@ -17508,7 +17508,7 @@ func TestSQLite_SourceOfTruthConfigJSON_LimitPruneGuardFailureKeepsEveryCandidat
 	require.NoError(t, config1.ConfigStore.CreateRateLimit(ctx, &tables.TableRateLimit{ID: "stale-rl", TokenMaxLimit: &tokenMax, TokenResetDuration: &tokenDur}))
 	config1.Close(ctx)
 
-	RegisterGovernanceLimitPruneGuard(func(context.Context, configstore.ConfigStore, []string, []string) (map[string]bool, map[string]bool, error) {
+	RegisterGovernanceLimitPruneGuard(func(context.Context, configstore.ConfigStore, *gorm.DB, []string, []string) (map[string]bool, map[string]bool, error) {
 		return nil, nil, errors.New("connection reset")
 	})
 	defer RegisterGovernanceLimitPruneGuard(nil)
@@ -17527,7 +17527,7 @@ func TestSQLite_SourceOfTruthConfigJSON_LimitPruneGuardFailureKeepsEveryCandidat
 	assert.Equal(t, 2, rateLimits)
 	config2.Close(ctx)
 
-	RegisterGovernanceLimitPruneGuard(func(context.Context, configstore.ConfigStore, []string, []string) (map[string]bool, map[string]bool, error) {
+	RegisterGovernanceLimitPruneGuard(func(context.Context, configstore.ConfigStore, *gorm.DB, []string, []string) (map[string]bool, map[string]bool, error) {
 		return nil, nil, nil
 	})
 	config3, err := LoadConfig(ctx, tempDir)
@@ -17644,21 +17644,30 @@ func TestUpdateGovernanceConfigInStore_RejectsSharedGovernanceIDs(t *testing.T) 
 		providerAdds []tables.TableProvider,
 		providerUpdates []tables.TableProvider,
 	) error {
-		return updateGovernanceConfigInStore(
-			ctx,
-			cfg,
-			nil, nil, // budgets
-			nil, nil, // rate limits
-			nil,      // entity types
-			nil, nil, // records
-			nil, nil, // virtual keys
-			nil, nil, // pricing overrides
-			modelAdds, modelUpdates,
-			providerAdds, providerUpdates,
-			false,
-			nil,
-			nil,
-		)
+		return cfg.ConfigStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
+			return updateGovernanceConfigInStore(
+				ctx,
+				cfg,
+				tx,
+				nil,
+				&configstore.GovernanceConfig{
+					ModelConfigs: slices.Concat(modelAdds, modelUpdates),
+					Providers:    slices.Concat(providerAdds, providerUpdates),
+				}, nil, // changed, before
+				nil, nil, // budgets
+				nil, nil, // rate limits
+				nil,      // entity types
+				nil, nil, // records
+				nil, nil, // virtual keys
+				nil, nil, // pricing overrides
+				modelAdds, modelUpdates,
+				providerAdds, providerUpdates,
+				false,
+				nil,
+				nil,
+				nil, // alignment before
+			)
+		})
 	}
 
 	setupConfig := func(t *testing.T) (*Config, string, string) {
@@ -18354,7 +18363,7 @@ func TestGenerateEntityHash_TeamRecordRuntimeVsMigrationParity(t *testing.T) {
 
 			saved := team
 			saved.Budgets = nil
-			_, err = saveEntityConfig(ctx, store, store.DB(), saved)
+			err = saveEntityConfig(ctx, store, store.DB(), saved)
 			require.NoError(t, err)
 			require.NoError(t, setRecordParents(ctx, store, store.DB(), saved))
 			for _, b := range team.Budgets {
@@ -26459,11 +26468,11 @@ func TestSQLite_SourceOfTruthConfigJSON_KeepsTiersOfGuardedVirtualKeys(t *testin
 	first.Close(ctx)
 
 	// The file drops the key and everything it declared; the guard keeps the key.
-	RegisterVirtualKeyPruneGuard(func(context.Context, configstore.ConfigStore, []string) (map[string]bool, error) {
+	RegisterVirtualKeyPruneGuard(func(context.Context, configstore.ConfigStore, *gorm.DB, []string) (map[string]bool, error) {
 		return map[string]bool{"vk-guarded": true}, nil
 	})
 	defer RegisterVirtualKeyPruneGuard(nil)
-	RegisterGovernanceLimitPruneGuard(func(_ context.Context, _ configstore.ConfigStore, budgetIDs, rateLimitIDs []string) (map[string]bool, map[string]bool, error) {
+	RegisterGovernanceLimitPruneGuard(func(_ context.Context, _ configstore.ConfigStore, _ *gorm.DB, budgetIDs, rateLimitIDs []string) (map[string]bool, map[string]bool, error) {
 		keep := map[string]bool{}
 		for _, id := range budgetIDs {
 			keep[id] = true
