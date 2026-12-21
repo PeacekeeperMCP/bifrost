@@ -14482,9 +14482,10 @@ func TestConfigStoreReadyHook_RunsBeforeGovernanceIsWritten(t *testing.T) {
 
 	calls := 0
 	teamsAtHook := int64(-1)
-	RegisterConfigStoreReadyHook(func(ctx context.Context, store configstore.ConfigStore) {
+	RegisterConfigStoreReadyHook(func(ctx context.Context, config *Config) error {
 		calls++
-		require.NoError(t, store.DB().Model(&tables.TableEntity{}).Where("entity_type = ?", tables.EntityTypeTeam).Count(&teamsAtHook).Error)
+		require.NoError(t, config.ConfigStore.DB().Model(&tables.TableEntity{}).Where("entity_type = ?", tables.EntityTypeTeam).Count(&teamsAtHook).Error)
+		return nil
 	})
 	defer RegisterConfigStoreReadyHook(nil)
 
@@ -14513,8 +14514,9 @@ func TestSQLite_Team_MigratedToProfile_SplitDoesNotRecreateItsBudget(t *testing.
 	require.NoError(t, config1.ConfigStore.DB().Where("id = ?", "team-1-budget").Delete(&tables.TableBudget{}).Error)
 	config1.Close(ctx)
 
-	RegisterConfigStoreReadyHook(func(context.Context, configstore.ConfigStore) {
+	RegisterConfigStoreReadyHook(func(context.Context, *Config) error {
 		governance.RegisterLegacyLimitGuard(migratedTeamGuard)
+		return nil
 	})
 	defer RegisterConfigStoreReadyHook(nil)
 	defer governance.RegisterLegacyLimitGuard(nil)
@@ -14709,8 +14711,9 @@ func TestSQLite_VirtualKey_OwnerGovernedByProfile_SplitCreatesItBare(t *testing.
 	tempDir := createTempDir(t)
 	createConfigFile(t, tempDir, governedKeyConfig(tempDir))
 
-	RegisterConfigStoreReadyHook(func(context.Context, configstore.ConfigStore) {
+	RegisterConfigStoreReadyHook(func(context.Context, *Config) error {
 		governance.RegisterLegacyLimitGuard(migratedTeamGuard)
+		return nil
 	})
 	defer RegisterConfigStoreReadyHook(nil)
 	defer governance.RegisterLegacyLimitGuard(nil)
@@ -14739,8 +14742,9 @@ func TestSQLite_VirtualKey_OwnerGovernedByProfile_ConfigJSONAppliesItsLimits(t *
 	configData.SourceOfTruth = SourceOfTruthConfigJSON
 	createConfigFile(t, tempDir, configData)
 
-	RegisterConfigStoreReadyHook(func(context.Context, configstore.ConfigStore) {
+	RegisterConfigStoreReadyHook(func(context.Context, *Config) error {
 		governance.RegisterLegacyLimitGuard(migratedTeamGuard)
+		return nil
 	})
 	defer RegisterConfigStoreReadyHook(nil)
 	defer governance.RegisterLegacyLimitGuard(nil)
@@ -14884,8 +14888,9 @@ func TestSQLite_VirtualKey_RateLimitSharedWithAnotherKey(t *testing.T) {
 			})
 			createConfigFile(t, tempDir, configData)
 			if governed {
-				RegisterConfigStoreReadyHook(func(context.Context, configstore.ConfigStore) {
+				RegisterConfigStoreReadyHook(func(context.Context, *Config) error {
 					governance.RegisterLegacyLimitGuard(migratedTeamGuard)
+					return nil
 				})
 				defer RegisterConfigStoreReadyHook(nil)
 				defer governance.RegisterLegacyLimitGuard(nil)
@@ -14931,8 +14936,9 @@ func TestSQLite_VirtualKey_ProviderConfigBudgetByID(t *testing.T) {
 				tables.TableBudget{ID: "pc-budget", MaxLimit: 2, ResetDuration: "1d", ProviderConfigID: schemas.Ptr(uint(4242))})
 			createConfigFile(t, tempDir, configData)
 			if governed {
-				RegisterConfigStoreReadyHook(func(context.Context, configstore.ConfigStore) {
+				RegisterConfigStoreReadyHook(func(context.Context, *Config) error {
 					governance.RegisterLegacyLimitGuard(migratedTeamGuard)
+					return nil
 				})
 				defer RegisterConfigStoreReadyHook(nil)
 				defer governance.RegisterLegacyLimitGuard(nil)
@@ -15172,8 +15178,9 @@ func TestSQLite_VirtualKey_OwnerGovernedByProfile_UnresolvedNewKeySkipsItsBudget
 	patched := strings.Replace(string(raw), `"sk-bf-governed-key-1"`, `"env.BIFROST_TEST_UNSET_GOVERNED_KEY_VALUE"`, 1)
 	require.NotEqual(t, string(raw), patched)
 	require.NoError(t, os.WriteFile(configPath, []byte(patched), 0644))
-	RegisterConfigStoreReadyHook(func(context.Context, configstore.ConfigStore) {
+	RegisterConfigStoreReadyHook(func(context.Context, *Config) error {
 		governance.RegisterLegacyLimitGuard(migratedTeamGuard)
+		return nil
 	})
 	defer RegisterConfigStoreReadyHook(nil)
 	defer governance.RegisterLegacyLimitGuard(nil)
