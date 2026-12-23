@@ -137,3 +137,36 @@ func TestDerivedWindowIDMatchesTheUpgrade(t *testing.T) {
 	assert.Equal(t, "32bf3518-6263-721d-9788-6664f0c973e3", DerivedWindowID("mc-a", "1d"))
 	assert.NotEqual(t, DerivedWindowID("vk-limit-1", "1h"), DerivedWindowID("vk-limit-1", "1d"), "each period of a limit has its own ID")
 }
+
+// TestTwoLimitsOfOnePlaceMergeToTheLowerCaps checks that merging keeps a window per period of either limit, the lower
+// of each cap, a cap only one has, the first one's window ID, and a switch either has on.
+func TestTwoLimitsOfOnePlaceMergeToTheLowerCaps(t *testing.T) {
+	first := LimitConfig{CalendarAligned: true, Windows: []LimitWindowConfig{
+		{ID: "a", Reset: "1d", Cost: bifrost.Ptr(10.0), Tokens: bifrost.Ptr(int64(5))},
+		{Reset: "1Q", Cost: bifrost.Ptr(1.0)},
+	}}
+	second := LimitConfig{ExcludeCachedReadTokens: true, Windows: []LimitWindowConfig{
+		{ID: "b", Reset: "1d", Cost: bifrost.Ptr(4.0), Tokens: bifrost.Ptr(int64(9)), Requests: bifrost.Ptr(int64(2))},
+		{ID: "q", Reset: "1Q", Cost: bifrost.Ptr(2.0), ResetConfig: &BudgetResetConfig{QuarterStartMonth: 4}},
+		{ID: "c", Reset: "1h", Requests: bifrost.Ptr(int64(1))},
+	}}
+	assert.Equal(t, LimitConfig{CalendarAligned: true, ExcludeCachedReadTokens: true, Windows: []LimitWindowConfig{
+		{ID: "a", Reset: "1d", Cost: bifrost.Ptr(4.0), Tokens: bifrost.Ptr(int64(5)), Requests: bifrost.Ptr(int64(2))},
+		{ID: "q", Reset: "1Q", Cost: bifrost.Ptr(1.0), ResetConfig: &BudgetResetConfig{QuarterStartMonth: 4}},
+		{ID: "c", Reset: "1h", Requests: bifrost.Ptr(int64(1))},
+	}}, first.Merge(second))
+	assert.Equal(t, 10.0, *first.Windows[0].Cost, "the merged limit is a new one")
+}
+
+// TestFieldsThatSetLimitsBeforeWindowsAreRefused checks that each field a limit replaced is refused by name wherever it
+// is set, null included, and that an object without one, or with one inside another object, passes.
+func TestFieldsThatSetLimitsBeforeWindowsAreRefused(t *testing.T) {
+	for _, field := range []string{"budgets", "budget", "rate_limit", "calendar_aligned", "budget_id", "rate_limit_id"} {
+		err := RefuseV2LimitFields([]byte(`{"name":"p","`+field+`":null}`), "an access profile")
+		var removed *RemovedLimitFieldError
+		require.ErrorAs(t, err, &removed, field)
+		assert.Contains(t, err.Error(), `"`+field+`" is no longer a field of an access profile`)
+	}
+	require.NoError(t, RefuseV2LimitFields([]byte(`{"name":"p","limit":{"calendar_aligned":true}}`), "an access profile"))
+	require.Error(t, RefuseV2LimitFields([]byte(`[]`), "an access profile"), "what is not an object")
+}
